@@ -11,13 +11,13 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 import webbrowser
 import io
-import shutil # Still needed for potential future use? Maybe remove later if not used.
+# shutil removed as it is unused
 
 # --- Attempt to import dependencies ---
 try:
     from mutagen.flac import FLAC
     from mutagen.mp3 import MP3
-    from mutagen.id3 import ID3NoHeaderError
+    from mutagen.id3 import ID3NoHeaderError, TBPM, TMOO, TXXX
     from mutagen.mp4 import MP4
     from mutagen import MutagenError
     from mutagen.oggvorbis import OggVorbis
@@ -32,6 +32,10 @@ except ImportError:
     class MutagenError(Exception): pass
     class OggVorbis: pass
     class OggOpus: pass
+    # Mock classes for ID3 frames to avoid NameError if import fails
+    class TBPM: pass
+    class TMOO: pass
+    class TXXX: pass
     print("WARNING: Mutagen library not found.", file=sys.stderr)
 
 try:
@@ -51,6 +55,14 @@ except ImportError:
         def PhotoImage(img): return None
     class UnidentifiedImageError(Exception): pass
     print("WARNING: Pillow (PIL) library not found.", file=sys.stderr)
+
+try:
+    import librosa
+    import numpy as np
+    AUDIO_ANALYSIS_AVAILABLE = True
+except ImportError:
+    AUDIO_ANALYSIS_AVAILABLE = False
+    print("WARNING: Librosa or Numpy not found. Audio analysis disabled.", file=sys.stderr)
 
 
 # --- Constants ---
@@ -80,6 +92,7 @@ STATUS_FAILED_META = "❌ No Meta"; STATUS_FAILED_SEARCH = "❌ No Search Result
 STATUS_FAILED_DOWNLOAD = "❌ Download Failed"; STATUS_SKIPPED_MANUAL = "⏭️ Skipped (Manual)"; STATUS_EXISTS = "💾 Exists"
 STATUS_ERROR = "🔥 Error"; STATUS_FAILED_ALL = "❌ Exhausted"
 STATUS_NEEDS_REVIEW = "⚠️ Needs Review"; STATUS_REVIEWING = "👀 Reviewing..."
+STATUS_ANALYZING = "🧠 Analyzing..." # New status for audio analysis
 # STATUS_MERGED = "🚚 Merged" # No longer needed
 
 
@@ -102,6 +115,158 @@ def _get_startupinfo():
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = subprocess.SW_HIDE
     return startupinfo
+
+# --- Audio Analysis Functions ---
+def analyze_audio_features(filepath):
+    """
+    Extracts audio features using librosa.
+    Returns: bpm (float), features (dict) or (None, None) on failure.
+    """
+    if not AUDIO_ANALYSIS_AVAILABLE: return None, None
+    try:
+        # Load audio (only first 60 seconds to speed up)
+        y, sr = librosa.load(filepath, duration=60)
+
+        # Extract BPM
+        onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+        tempo = librosa.feature.tempo(onset_envelope=onset_env, sr=sr)
+        bpm = tempo[0] if isinstance(tempo, np.ndarray) else tempo
+
+        # Extract other features for mood detection
+        # RMS Energy (Intensity/Volume)
+        rms = librosa.feature.rms(y=y)
+        rms_mean = np.mean(rms)
+
+        # Spectral Centroid (Brightness)
+        cent = librosa.feature.spectral_centroid(y=y, sr=sr)
+        cent_mean = np.mean(cent)
+
+        # Zero Crossing Rate (Noisiness)
+        zcr = librosa.feature.zero_crossing_rate(y)
+        zcr_mean = np.mean(zcr)
+
+        # Harmonic/Percussive separation (for aggression/smoothness)
+        y_harmonic, y_percussive = librosa.effects.hpss(y)
+        harmonic_mean = np.mean(np.abs(y_harmonic))
+        percussive_mean = np.mean(np.abs(y_percussive))
+
+        features = {
+            'rms': rms_mean,
+            'centroid': cent_mean,
+            'zcr': zcr_mean,
+            'harmonic': harmonic_mean,
+            'percussive': percussive_mean,
+            'bpm': bpm
+        }
+        return bpm, features
+    except Exception as e:
+        logger.error(f"Audio analysis failed for {filepath}: {e}")
+        return None, None
+
+def determine_moods(features):
+    """
+    Determines 3-7 emotional mood tags based on audio features.
+    """
+    if not features: return []
+
+    bpm = features['bpm']
+    rms = features['rms'] # Energy/Intensity (typ. 0.0 to 0.5+)
+    cent = features['centroid'] # Brightness (typ. 500 to 5000+)
+    zcr = features['zcr'] # Noisiness (typ. 0.0 to 0.1+)
+    perc_ratio = features['percussive'] / (features['harmonic'] + 1e-6)
+
+    # Emotional Mood Pool
+    moods = set()
+
+    # BPM-based logic
+    if bpm > 140:
+        moods.add("Energetic")
+        moods.add("Intense")
+        if rms > 0.2: moods.add("Euphoric")
+    elif bpm > 110:
+        moods.add("Upbeat")
+        if cent > 2500: moods.add("Happy")
+    elif bpm < 80:
+        moods.add("Slow")
+        moods.add("Calm")
+        if rms < 0.1: moods.add("Relaxed")
+
+    # Energy/Intensity logic
+    if rms > 0.25:
+        moods.add("Powerful")
+        moods.add("Aggressive") if perc_ratio > 1.0 else moods.add("Epic")
+    elif rms < 0.05:
+        moods.add("Quiet")
+        moods.add("Gentle")
+        moods.add("Melancholic")
+
+    # Timbre/Brightness logic
+    if cent > 3000:
+        moods.add("Bright")
+        moods.add("Excited")
+    elif cent < 1500:
+        moods.add("Dark")
+        moods.add("Deep")
+        moods.add("Ominous")
+
+    # Mood padding to ensure min 3, max 7
+    # Default fallback moods if we don't have enough
+    fallbacks = ["Sentimental", "Smooth", "Atmospheric", "Groovy", "Soulful", "Raw", "Playful"]
+
+    final_moods = list(moods)
+
+    # Fill up to 3
+    for m in fallbacks:
+        if len(final_moods) >= 3: break
+        if m not in final_moods: final_moods.append(m)
+
+    # Trim to 7
+    return final_moods[:7]
+
+def write_metadata(filepath, bpm, moods):
+    """
+    Writes BPM and Mood tags to the file using Mutagen.
+    """
+    if not MUTAGEN_AVAILABLE: return False
+    try:
+        audio = None
+        try: from mutagen import File; audio = File(filepath)
+        except: pass
+
+        if not audio:
+            logger.warning(f"Mutagen could not open {filepath} for writing.")
+            return False
+
+        mood_str = "; ".join(moods)
+        bpm_int = int(round(bpm))
+
+        # Handle different formats
+        if isinstance(audio, MP3):
+            # BPM
+            audio.tags.add(TBPM(encoding=3, text=[str(bpm_int)]))
+            # Mood (TMOO is standard in ID3v2.4, but TXXX:MOOD is common too)
+            audio.tags.add(TMOO(encoding=3, text=[mood_str]))
+            # Also add TXXX for broader compatibility
+            audio.tags.add(TXXX(encoding=3, desc='MOOD', text=[mood_str]))
+            audio.save()
+
+        elif isinstance(audio, (FLAC, OggVorbis, OggOpus)):
+            audio['bpm'] = str(bpm_int)
+            audio['mood'] = mood_str
+            audio.save()
+
+        elif isinstance(audio, MP4):
+            # Apple iTunes tags
+            audio['tmpo'] = [bpm_int]
+            # Custom mood tag
+            audio['----:com.apple.iTunes:MOOD'] = [mood_str.encode('utf-8')]
+            audio.save()
+
+        logger.info(f"Wrote metadata to {filepath}: BPM={bpm_int}, Moods={mood_str}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to write metadata for {filepath}: {e}")
+        return False
 
 def _worker_sanitize_filename(name):
     if not name: return "Untitled"
@@ -298,54 +463,70 @@ def _worker_filter_and_select(videos, artist, title, gui_queue, is_override=Fals
 # --- UPDATED: perform_download finds file in directory ---
 def perform_download(video_id, sanitized_artist, sanitized_title, output_dir, final_quality_format, gui_queue):
     """
-    Synchronously downloads the video using yt-dlp. Finds the downloaded file in the output directory.
+    Synchronously downloads the video using yt-dlp.
+    Uses --print filename to reliably determine the output path.
     Returns (success_bool, final_full_path_or_None).
     """
     if not video_id: logger.error("Download attempt with missing video ID."); return False, None
-    # --- Output template now uses the flat output_dir ---
-    output_template = os.path.join(output_dir, f"{sanitized_artist} - {sanitized_title}.%(ext)s")
-    expected_prefix = f"{sanitized_artist} - {sanitized_title}." # Used to find the file later
 
-    # Command without --print filename
+    output_template = os.path.join(output_dir, f"{sanitized_artist} - {sanitized_title}.%(ext)s")
+
+    # 1. Determine expected filename
+    expected_full_path = None
+    get_filename_cmd = ['yt-dlp', '--print', 'filename', '-f', final_quality_format, '-o', output_template, '--no-warnings', '--', f'https://www.youtube.com/watch?v={video_id}']
+
+    try:
+        process_name = subprocess.Popen(get_filename_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', startupinfo=_get_startupinfo())
+        stdout_name, stderr_name = process_name.communicate(timeout=30)
+        if process_name.returncode == 0 and stdout_name:
+            expected_full_path = stdout_name.strip().split('\n')[0]
+            logger.info(f"Expected filename determined: {expected_full_path}")
+        else:
+            logger.warning(f"Could not determine filename pre-download: {stderr_name}")
+    except Exception as e:
+        logger.warning(f"Error determining filename: {e}")
+
+    # 2. Perform Download
     command = ['yt-dlp', '-f', final_quality_format, '-o', output_template, '--no-warnings', '--ignore-errors', '--force-overwrites', '--no-part', '--concurrent-fragments', '4', '--', f'https://www.youtube.com/watch?v={video_id}']
-    logger.info(f"Attempting download: ID {video_id} for '{sanitized_artist} - {sanitized_title}' to '{output_dir}'")
+    logger.info(f"Attempting download: ID {video_id} for '{sanitized_artist} - {sanitized_title}'")
+
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', startupinfo=_get_startupinfo())
         stdout, stderr = process.communicate(timeout=600) # Wait for download to finish
 
         if process.returncode == 0:
-            logger.info(f"yt-dlp process completed successfully for {video_id}. Verifying file presence...")
-            # --- Find the downloaded file ---
+            logger.info(f"yt-dlp process completed successfully for {video_id}.")
+
+            # 3. Verify file existence
+            if expected_full_path and os.path.exists(expected_full_path):
+                return True, expected_full_path
+
+            # Fallback verification (if print filename failed)
+            expected_prefix = f"{sanitized_artist} - {sanitized_title}."
             found_path = None
             is_windows = sys.platform == "win32"
             expected_prefix_lower = expected_prefix.lower() if is_windows else expected_prefix
 
-            for attempt in range(5): # Try for ~1 second total
+            for attempt in range(5):
                 try:
                     if os.path.isdir(output_dir):
                         for filename in os.listdir(output_dir):
                             match_name = filename.lower() if is_windows else filename
                             if match_name.startswith(expected_prefix_lower):
                                 found_path = os.path.join(output_dir, filename)
-                                logger.info(f"Found downloaded file: {found_path}")
-                                break # Exit inner loop
-                        if found_path:
-                             break # Exit outer loop
-                    else:
-                         logger.warning(f"Output directory {output_dir} doesn't exist or isn't a directory during file check.")
-                         break # Don't retry if dir is bad
+                                logger.info(f"Found downloaded file (fallback search): {found_path}")
+                                break
+                        if found_path: break
                 except Exception as list_err:
-                    logger.warning(f"Error listing directory {output_dir} on attempt {attempt+1}: {list_err}")
+                    logger.warning(f"Error listing directory {output_dir}: {list_err}")
 
                 if not found_path:
-                    logger.debug(f"File check attempt {attempt+1}/5 failed for prefix '{expected_prefix}' in {output_dir}, waiting...")
                     time.sleep(0.2 * (attempt + 1))
-            # --- End file finding ---
 
             if found_path:
                 return True, found_path
             else:
-                logger.error(f"Download process succeeded for {video_id} but could not find file matching prefix '{expected_prefix}' in {output_dir} after retries.")
+                logger.error(f"Download succeeded but file not found. Expected: {expected_full_path or expected_prefix}")
                 return False, None
         else:
             logger.error(f"yt-dlp download failed {video_id}. Code: {process.returncode}. Stderr: {stderr.strip()}")
@@ -612,6 +793,40 @@ def worker_thread_main(music_dir, output_dir_base, options, filepaths, gui_queue
         logger.info("Worker thread finishing initial pass.")
         try: gui_queue.put({'type': 'initial_pass_complete', 'data': {'error': error_occurred}})
         except Exception as qe: logger.error(f"Failed to put completion message in queue: {qe}")
+
+def analysis_worker_thread(filepaths, gui_queue, stop_event):
+    """
+    Worker thread for batch audio analysis.
+    """
+    total_files = len(filepaths)
+    processed_count = 0
+    error_occurred = None
+
+    try:
+        for filepath in filepaths:
+            if stop_event.is_set(): break
+            processed_count += 1
+            gui_queue.put({'type': 'progress_update', 'data': {'current': processed_count, 'total': total_files}})
+            gui_queue.put({'type': 'status_update', 'data': {'filepath': filepath, 'status': STATUS_ANALYZING, 'message': 'Calculating BPM & Mood...'}})
+
+            bpm, features = analyze_audio_features(filepath)
+
+            if bpm and features:
+                moods = determine_moods(features)
+                if write_metadata(filepath, bpm, moods):
+                    gui_queue.put({'type': 'status_update', 'data': {'filepath': filepath, 'status': STATUS_COMPLETE, 'message': f'BPM: {int(bpm)} | Moods: {len(moods)}'}})
+                else:
+                    gui_queue.put({'type': 'status_update', 'data': {'filepath': filepath, 'status': STATUS_FAILED_META, 'message': 'Write Failed'}})
+            else:
+                 gui_queue.put({'type': 'status_update', 'data': {'filepath': filepath, 'status': STATUS_FAILED_META, 'message': 'Analysis Failed'}})
+
+    except Exception as e:
+        logger.error(f"Analysis worker error: {e}", exc_info=True)
+        error_occurred = str(e)
+    finally:
+        logger.info("Analysis worker finished.")
+        try: gui_queue.put({'type': 'initial_pass_complete', 'data': {'error': error_occurred}})
+        except: pass
 
 
 # --- Tooltip Class ---
@@ -1103,11 +1318,13 @@ class App(tk.Tk):
         self.start_button = ttk.Button(self.button_frame, text="Start Processing", command=self.start_processing, style='TButton'); self.start_button.pack(side=tk.LEFT, padx=5)
         self.review_button = ttk.Button(self.button_frame, text="Review Pending (0)", command=self.start_review_phase, state=tk.DISABLED, style='TButton'); self.review_button.pack(side=tk.LEFT, padx=5)
         ToolTip(self.review_button, "Process files that need manual input (search/selection).")
-        self.stop_button = ttk.Button(self.button_frame, text="Stop", command=self.stop_processing, state=tk.DISABLED, style='Stop.TButton'); self.stop_button.pack(side=tk.LEFT, padx=5)
 
-        # --- Merge Button Removed ---
-        # self.merge_button = ttk.Button(self.button_frame, text="Merge Videos", command=self.start_merge, style='Merge.TButton')
-        # ToolTip(self.merge_button, "Move downloaded videos into original music folders.")
+        # --- Analyze Button ---
+        self.analyze_button = ttk.Button(self.button_frame, text="Analyze Library Only", command=self.start_analysis, style='TButton')
+        self.analyze_button.pack(side=tk.LEFT, padx=5)
+        ToolTip(self.analyze_button, "Analyze audio files for BPM and Mood, and write tags (No Download).")
+
+        self.stop_button = ttk.Button(self.button_frame, text="Stop", command=self.stop_processing, state=tk.DISABLED, style='Stop.TButton'); self.stop_button.pack(side=tk.LEFT, padx=5)
 
         start_tooltip = ""; can_start = MUTAGEN_AVAILABLE and REQUESTS_AVAILABLE and PILLOW_AVAILABLE and self.yt_dlp_ok
         if not can_start:
@@ -1117,6 +1334,10 @@ class App(tk.Tk):
             if not PILLOW_AVAILABLE: missing.append('Pillow')
             if not self.yt_dlp_ok: missing.append('yt-dlp (not found in PATH)')
             start_tooltip = f"Disabled. Missing: {', '.join(missing)}"; ToolTip(self.start_button, start_tooltip)
+
+        if not AUDIO_ANALYSIS_AVAILABLE:
+            self.analyze_button.config(state=tk.DISABLED)
+            ToolTip(self.analyze_button, "Disabled. Librosa/Numpy not found.")
 
     def _validate_int(self, P):
         if P == "" or P.isdigit(): return True
@@ -1489,6 +1710,11 @@ class App(tk.Tk):
              else:
                  self.review_button.config(state=review_state)
 
+        # Enable Analyze Button
+        analyze_state = tk.NORMAL if (not is_worker_running and not self.is_reviewing and AUDIO_ANALYSIS_AVAILABLE) else tk.DISABLED
+        if hasattr(self, 'analyze_button') and self.analyze_button.winfo_exists():
+             self.analyze_button.config(state=analyze_state)
+
         # Stop button state managed elsewhere
 
 
@@ -1496,19 +1722,48 @@ class App(tk.Tk):
         """Shows Start, Review, Stop buttons."""
         if hasattr(self, 'start_button'): self.start_button.pack(side=tk.LEFT, padx=5)
         if hasattr(self, 'review_button'): self.review_button.pack(side=tk.LEFT, padx=5)
+        if hasattr(self, 'analyze_button'): self.analyze_button.pack(side=tk.LEFT, padx=5)
         if hasattr(self, 'stop_button'): self.stop_button.pack(side=tk.LEFT, padx=5)
 
     def _hide_standard_buttons(self):
         """Hides Start, Review, Stop buttons."""
         if hasattr(self, 'start_button'): self.start_button.pack_forget()
         if hasattr(self, 'review_button'): self.review_button.pack_forget()
+        if hasattr(self, 'analyze_button'): self.analyze_button.pack_forget()
         if hasattr(self, 'stop_button'): self.stop_button.pack_forget()
 
-    # --- REMOVED Merge Button Functions ---
-    # def _show_merge_button(self): ...
-    # def _hide_merge_button(self): ...
-    # def start_merge(self): ...
+    def start_analysis(self):
+        """Starts the audio analysis worker thread."""
+        if not AUDIO_ANALYSIS_AVAILABLE:
+             messagebox.showerror("Missing Dependencies", "Librosa/Numpy not found. Cannot analyze audio.", parent=self)
+             return
 
+        music_dir = self.music_dir.get()
+        if not music_dir or not os.path.isdir(music_dir):
+             messagebox.showerror("Input Error", "Select valid music directory.", parent=self)
+             return
+
+        if not self.file_list_data:
+             messagebox.showinfo("Scan Needed", "Select music directory first.", parent=self)
+             self.scan_music_files()
+             if not self.file_list_data: return
+
+        self.stop_event.clear()
+        self._show_standard_buttons()
+
+        # Disable buttons
+        self.start_button.config(state=tk.DISABLED)
+        self.analyze_button.config(state=tk.DISABLED)
+        self.review_button.config(state=tk.DISABLED)
+        self.stop_button.config(state=tk.NORMAL)
+
+        self.processing_thread = threading.Thread(
+            target=analysis_worker_thread,
+            args=(list(self.file_list_data.keys()), self.gui_queue, self.stop_event),
+            daemon=True
+        )
+        self.processing_thread.start()
+        logger.info("Analysis thread started.")
 
     def start_processing(self):
         """Validates inputs and starts the background processing thread."""

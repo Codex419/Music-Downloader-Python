@@ -1,0 +1,8 @@
+mutagen
+requests
+Pillow
+yt-dlp
+librosa
+numpy
+soundfile
+scipy
